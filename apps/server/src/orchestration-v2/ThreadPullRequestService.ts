@@ -91,9 +91,9 @@ const resolveProjectForPullRequestDiscovery = Effect.fn(
   repositoryIdentities: RepositoryIdentityResolver.RepositoryIdentityResolver["Service"],
   options?: { readonly refresh?: boolean },
 ) {
-  // Post-turn discovery refreshes 15-minute identity caches because agents may add remotes.
+  // Agents can add or replace remotes. Confirm any new association unconditionally below.
   const repositoryIdentity = yield* repositoryIdentities
-    .resolve(project.workspaceRoot, { refresh: options?.refresh ?? false })
+    .resolve(project.workspaceRoot, { refresh: options?.refresh ? "if-changed" : false })
     .pipe(Effect.orElseSucceed(() => null));
   return {
     project: { ...project, repositoryIdentity },
