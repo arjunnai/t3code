@@ -3,6 +3,7 @@ import {
   DatabaseReclaimError,
   type DatabaseStorageStatus,
 } from "@t3tools/contracts/settings";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -102,31 +103,36 @@ const make = Effect.gen(function* () {
         readonly incrementalVacuum: boolean;
       }
     | undefined;
-  const readLayout = Effect.suspend(() =>
-    layout !== undefined
-      ? Effect.succeed(layout)
-      : Effect.gen(function* () {
-          const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
-          const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
-          const autoVacuum = mode[0]?.auto_vacuum ?? 0;
-          layout = {
-            pageSize: size[0]?.page_size ?? 0,
-            autoVacuum,
-            incrementalVacuum: autoVacuum === 2,
-          };
-          return layout;
-        }),
+  const readLayout = NodeSqliteClient.readOnly(
+    Effect.suspend(() =>
+      layout !== undefined
+        ? Effect.succeed(layout)
+        : Effect.gen(function* () {
+            const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
+            const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
+            const autoVacuum = mode[0]?.auto_vacuum ?? 0;
+            layout = {
+              pageSize: size[0]?.page_size ?? 0,
+              autoVacuum,
+              incrementalVacuum: autoVacuum === 2,
+            };
+            return layout;
+          }),
+    ),
   );
-  const readPages = Effect.gen(function* () {
-    const { pageSize, incrementalVacuum } = yield* readLayout;
-    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
-    const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-    return {
-      databaseBytes: (pages[0]?.page_count ?? 0) * pageSize,
-      reclaimableBytes: (free[0]?.freelist_count ?? 0) * pageSize,
-      incrementalVacuum,
-    };
-  });
+  // Status reads run on the reader pool so a busy or large database never queues them on the writer.
+  const readPages = NodeSqliteClient.readOnly(
+    Effect.gen(function* () {
+      const { pageSize, incrementalVacuum } = yield* readLayout;
+      const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
+      const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+      return {
+        databaseBytes: (pages[0]?.page_count ?? 0) * pageSize,
+        reclaimableBytes: (free[0]?.freelist_count ?? 0) * pageSize,
+        incrementalVacuum,
+      };
+    }),
+  );
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
     const { databaseBytes, reclaimableBytes, incrementalVacuum } = yield* readPages;
@@ -203,7 +209,9 @@ const make = Effect.gen(function* () {
     return Effect.gen(function* () {
       const { incrementalVacuum, pageSize } = yield* readLayout;
       if (!incrementalVacuum) return false;
-      const pages = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+      const pages = yield* NodeSqliteClient.readOnly(
+        sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`,
+      );
       const free = pages[0]?.freelist_count ?? 0;
       const backlog = free * pageSize >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
       if (backlog) yield* growWriterCache(pageSize);

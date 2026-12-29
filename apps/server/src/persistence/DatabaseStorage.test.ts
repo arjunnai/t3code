@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { DatabaseStorageStatus } from "@t3tools/contracts/settings";
 import { assert, it } from "@effect/vitest";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
@@ -22,6 +23,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import * as DatabaseStorage from "./DatabaseStorage.ts";
 import * as Sqlite from "./Sqlite.ts";
+import { traceSqlRouting } from "./testkit/SqliteRouting.ts";
 
 const freePages = Effect.map(
   Effect.flatMap(
@@ -82,6 +84,62 @@ it.effect.each([false, true])("returns freed pages online without losing data (f
     assert.equal(spans[1]?.attributes.get("db.reclaimed_pages"), before - 1024);
     assert.deepEqual(yield* sql`SELECT value FROM retained`, [{ value: "keep" }]);
   }).pipe(Effect.provide(storageLayer(file))),
+);
+
+it.effect("publishes storage status from the reader pool", () =>
+  Effect.gen(function* () {
+    const traced = traceSqlRouting();
+    const status = yield* Effect.gen(function* () {
+      const storage = yield* DatabaseStorage.DatabaseStorage;
+      return yield* storage.status.pipe(
+        Stream.filter((current) => current !== null),
+        Stream.runHead,
+      );
+    }).pipe(Effect.provide(storageLayer(true)), traced.trace);
+    assert.isNotNull(status);
+    const statusQueries = traced.queries.filter(({ query }) =>
+      /^\s*PRAGMA\s+(page_count|freelist_count)/i.test(query),
+    );
+    assert.isAtLeast(statusQueries.length, 2);
+    for (const { connection } of statusQueries) assert.equal(connection, "reader");
+  }),
+);
+
+it.effect("publishes storage status while the writer is held", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const storage = yield* DatabaseStorage.DatabaseStorage;
+    const first = yield* storage.status.pipe(
+      Stream.filter((current): current is DatabaseStorageStatus => current !== null),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+    );
+    yield* sql`CREATE TABLE added_pages (value TEXT)`;
+    yield* sql`INSERT INTO added_pages VALUES ('x')`;
+    const held = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const writer = yield* sql
+      .withTransaction(
+        Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      )
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(held);
+    const published = yield* Effect.forkChild(
+      storage.status.pipe(
+        Stream.filter(
+          (current): current is DatabaseStorageStatus =>
+            current !== null && current.databaseBytes !== first.databaseBytes,
+        ),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      ),
+    );
+    yield* TestClock.adjust("1 minute");
+    const next = yield* Fiber.join(published);
+    assert.isAbove(next.databaseBytes, first.databaseBytes);
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(writer);
+  }).pipe(Effect.provide(storageLayer(true))),
 );
 
 it.effect("waits longer between passes that reach the page limit, until one does not", () =>
