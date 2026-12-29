@@ -529,6 +529,50 @@ describe("AcpMcpStdioBridge", () => {
       expect(sent).toContainEqual({ jsonrpc: "2.0", id: "server-ping", result: {} });
     }),
   );
+  it.effect("splits stdin lines across byte chunks without splitting raw U+2028 in a string", () =>
+    Effect.gen(function* () {
+      const input = new NodeStream.PassThrough();
+      const written: Array<string> = [];
+      const requests: Array<string> = [];
+      const fiber = yield* Effect.forkChild(
+        runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          input,
+          output: { write: (chunk) => void written.push(chunk) },
+          fetchImplementation: async (_url, init) => {
+            const body = String(init?.body ?? "");
+            requests.push(body);
+            const { id } = JSON.parse(body) as { id: number };
+            return Response.json({ jsonrpc: "2.0", id, result: {} });
+          },
+        }),
+      );
+      const line = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: { q: "a\u2028b", café: "😀" },
+      });
+      const bytes = new TextEncoder().encode(`${line}\r\n`);
+      const crIndex = bytes.indexOf(0x0d);
+      const emojiIndex = bytes.indexOf(0xf0);
+      input.write(bytes.subarray(0, emojiIndex + 1));
+      input.write(bytes.subarray(emojiIndex + 1, crIndex + 1));
+      input.write(bytes.subarray(crIndex + 1));
+      input.end();
+      yield* Fiber.join(fiber);
+
+      expect(requests).toHaveLength(1);
+      expect(JSON.parse(requests[0]!)).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: { q: "a\u2028b", café: "😀" },
+      });
+      expect(written).toHaveLength(1);
+    }),
+  );
 
   it.effect("keeps the server's JSON-RPC error on a failed tool call", () =>
     Effect.gen(function* () {
