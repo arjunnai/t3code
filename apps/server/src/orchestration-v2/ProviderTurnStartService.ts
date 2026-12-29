@@ -59,8 +59,8 @@ import {
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
 } from "./Adapters/ClaudeAdapterSupport.ts";
 import { withTurnStartLeases, withTurnStartReservation } from "../workspace/workspaceLease.ts";
-import { projectFolders } from "../workspace/WorkspaceFolders.ts";
-import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { makeSharedCheckoutRoots } from "../git/sharedCheckoutGuard.ts";
+import type * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
@@ -557,7 +557,7 @@ export const layer: Layer.Layer<
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
-    const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
+    const sharedCheckoutRoots = yield* makeSharedCheckoutRoots;
     const path = yield* Path.Path;
     const projects = yield* ProjectStore.ProjectStoreV2;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
@@ -4192,32 +4192,6 @@ export const layer: Layer.Layer<
         ),
       );
     });
-
-    const sharedCheckoutRoots = Effect.fn("ProviderTurnStartService.sharedCheckoutRoots")(
-      function* (project: ProjectStore.ProjectRow, policyPaths: ReadonlyArray<string>) {
-        const folders = yield* projectFolders(project).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-        );
-        const paths = new Set([
-          project.workspaceRoot,
-          ...folders.map((folder) => folder.path),
-          ...policyPaths,
-        ]);
-        const roots = yield* Effect.forEach(
-          paths,
-          (folder) => {
-            const cwd = path.resolve(folder);
-            return gitWorkflow.repositoryRoot(cwd).pipe(
-              Effect.orElseSucceed(() => null),
-              Effect.map((root) => root ?? cwd),
-            );
-          },
-          { concurrency: 8 },
-        );
-        return { paths, roots };
-      },
-    );
 
     const startWithWorkspaceLease: ProviderTurnStartServiceV2Shape["start"] = Effect.fn(
       "ProviderTurnStartService.start",

@@ -12,6 +12,8 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { makeSharedCheckoutRoots } from "../git/sharedCheckoutGuard.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
@@ -113,6 +115,78 @@ const fixture = Effect.gen(function* () {
   };
   return { fs, path, baseDir, worktreesDir, workspaceRoot, worktreePath, git, restore, thread };
 });
+
+it.effect("probes Git once for 80 tracked folders sharing the turn's checkout", () =>
+  Effect.gen(function* () {
+    const { fs, path, workspaceRoot } = yield* fixture;
+    const workflow = yield* GitWorkflowService.GitWorkflowService;
+    const probes: string[] = [];
+    const sharedCheckoutRoots = yield* makeSharedCheckoutRoots.pipe(
+      Effect.provideService(GitWorkflowService.GitWorkflowService, {
+        ...workflow,
+        repositoryRoot: (cwd) => {
+          probes.push(cwd);
+          return workflow.repositoryRoot(cwd);
+        },
+      }),
+    );
+    const trackedFolders = Array.from({ length: 80 }, (_, i) => ({
+      name: String(i),
+      path: path.join(workspaceRoot, "packages", String(i)),
+    }));
+    yield* Effect.forEach(trackedFolders, (folder) =>
+      fs.makeDirectory(folder.path, { recursive: true }),
+    );
+    const { roots } = yield* sharedCheckoutRoots({ workspaceRoot, trackedFolders }, []);
+    assert.deepStrictEqual(roots, Array(81).fill(workspaceRoot));
+    assert.deepStrictEqual(probes, [workspaceRoot]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("keeps separate turn leases for nested checkouts, links and non-Git folders", () =>
+  Effect.gen(function* () {
+    const { fs, path, baseDir, workspaceRoot, git } = yield* fixture;
+    const sharedCheckoutRoots = yield* makeSharedCheckoutRoots;
+    const project = { workspaceRoot, trackedFolders: [] };
+    const nested = path.join(workspaceRoot, "vendor", "nested");
+    const leaf = path.join(nested, "src");
+    yield* fs.makeDirectory(leaf, { recursive: true });
+    assert.deepStrictEqual((yield* sharedCheckoutRoots(project, [leaf])).roots, [
+      workspaceRoot,
+      workspaceRoot,
+    ]);
+
+    yield* git(nested, ["init"]);
+    const external = path.join(baseDir, "external");
+    yield* git(baseDir, ["clone", workspaceRoot, external]);
+    yield* git(workspaceRoot, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      external,
+      "vendor/mod",
+    ]);
+    const submodule = path.join(workspaceRoot, "vendor", "mod");
+    const subdir = path.join(submodule, "lib");
+    yield* fs.makeDirectory(subdir);
+    const link = path.join(workspaceRoot, "link");
+    yield* fs.symlink(external, link);
+    const plain = path.join(baseDir, "plain");
+    yield* fs.makeDirectory(plain);
+    const jj = path.join(workspaceRoot, "jj");
+    yield* fs.makeDirectory(path.join(jj, ".t3code"), { recursive: true });
+    yield* fs.writeFileString(path.join(jj, ".t3code", "vcs.json"), '{"vcsKind":"jj"}');
+    const { paths, roots } = yield* sharedCheckoutRoots(project, [leaf, subdir, link, plain, jj]);
+    const byPath = new Map([...paths].map((folder, i) => [folder, roots[i]]));
+    assert.equal(byPath.get(workspaceRoot), workspaceRoot);
+    assert.equal(byPath.get(leaf), nested);
+    assert.equal(byPath.get(subdir), submodule);
+    assert.equal(byPath.get(link), external);
+    assert.equal(byPath.get(plain), plain);
+    assert.equal(byPath.get(jj), jj);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect(
   "recovers the local or newest pushed thread tip, else the current branch, remote default, or detached HEAD",

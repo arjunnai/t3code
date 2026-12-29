@@ -62,7 +62,7 @@ describe("VcsDriverRegistry", () => {
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
 
-  it.effect("reuses a negative lookup until a repository is created in an ancestor", () =>
+  it.effect("invalidates misses after git init and shares cold probes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -92,6 +92,13 @@ describe("VcsDriverRegistry", () => {
         assert.equal(foreground?.repository.rootPath, repoDir);
         assert.equal((yield* registry.resolve({ cwd })).repository.rootPath, repoDir);
         assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 3);
+
+        const concurrent = yield* Effect.all(
+          Array.from({ length: 10 }, () => registry.detect({ cwd: repoDir })),
+          { concurrency: "unbounded" },
+        );
+        assert.isTrue(concurrent.every((handle) => handle?.repository.rootPath === repoDir));
+        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 4);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
