@@ -5321,7 +5321,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           reasoningParts.set(key, { turnId, nativeItemId, stream, index });
           return key;
         };
-        const appendReasoning = Effect.fn("CodexAdapter.appendReasoning")(function* (
+        // Both summary and content arrive token by token, before coalescing.
+        const appendReasoning = Effect.fnUntraced(function* (
           payload: { turnId: string; itemId: string; delta: string },
           stream: "summary" | "content",
           index: number,
