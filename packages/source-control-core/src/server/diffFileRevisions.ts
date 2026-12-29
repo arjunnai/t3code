@@ -139,26 +139,31 @@ function nextEntry(patch: string, from: number): number {
   return at === -1 ? -1 : at + 1;
 }
 
-/** The one file's section of a multi-file patch, or null when no section names `path`. */
-export function diffFileSection(patch: string, path: string): string | null {
+/** Index only headers. Keep offsets into the budgeted patch instead of copies of its hunks. */
+export function indexDiffFileSections(patch: string) {
+  const sections = new Map<string, { start: number; end: number }>();
   let start = patch.startsWith(ENTRY) ? 0 : nextEntry(patch, 0);
   let deletion: string | null = null;
   while (start !== -1) {
-    const end = nextEntry(patch, start);
-    const section = end === -1 ? patch.slice(start) : patch.slice(start, end);
-    // Only the header names the file; hunks can be megabytes.
+    const next = nextEntry(patch, start);
+    const end = next === -1 ? patch.length : next;
+    const section = patch.slice(start, end);
     const hunk = section.indexOf("\n@@");
     const [entry] = parseEntries(hunk === -1 ? section : section.slice(0, hunk));
-    const matches = entry !== undefined && (entry.newPath ?? entry.oldPath) === path;
-    // Git emits a type change as a deletion followed by a creation at the same path.
-    if (deletion !== null) return matches ? deletion + section : deletion;
-    if (matches) {
-      if (!entry.deleted) return section;
-      deletion = section;
+    const path = entry?.newPath ?? entry?.oldPath;
+    if (path != null) {
+      const previous = sections.get(path);
+      // Git emits a type change as a deletion followed by a creation at the same path.
+      if (previous === undefined) sections.set(path, { start, end });
+      else if (deletion === path && previous.end === start) previous.end = end;
     }
-    start = end;
+    deletion = entry?.deleted ? (path ?? null) : null;
+    start = next;
   }
-  return deletion;
+  return (path: string) => {
+    const range = sections.get(path);
+    return range === undefined ? null : patch.slice(range.start, range.end);
+  };
 }
 
 /** Cuts hunk lines past `maxLength` and says how much was cut; headers stay whole. */

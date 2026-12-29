@@ -1,5 +1,9 @@
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
-import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
+import {
+  indexDiffFileSections,
+  parseDiffFilePaths,
+  truncateLongDiffLines,
+} from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -107,6 +111,7 @@ import {
   type ProviderCheckLog,
   type ProviderCheckRerun,
   type ProviderDiffFilePaths,
+  type ProviderDiffSlice,
   type ProviderFilterOptionPage,
   type ProviderListCursor,
   type ProviderChangeRequestStack,
@@ -165,23 +170,12 @@ const LIST_CACHE_CAPACITY = 64;
 const LIST_STATS_CACHE_CAPACITY = 32;
 const DETAIL_CACHE_CAPACITY = 128;
 const DIFF_CACHE_CAPACITY = 128;
-// Each holder stays within this UTF-16 patch budget as well as its entry-count bound.
+// Fresh and stale entries share this UTF-16 patch budget.
 const DIFF_CACHE_PATCH_BUDGET_BYTES = 32 * 1024 * 1024;
 const canCacheDiff = (value: PullRequestDiffResult) =>
   value.patch.length * 2 <= DIFF_CACHE_PATCH_BUDGET_BYTES;
-const diffCacheEvictions = (entries: Iterable<readonly [string, PullRequestDiffResult]>) => {
-  let bytes = 0;
-  const evictions: string[] = [];
-  for (const [key, value] of Array.from(entries).toReversed()) {
-    const size = value.patch.length * 2;
-    if (bytes + size > DIFF_CACHE_PATCH_BUDGET_BYTES) {
-      evictions.push(key);
-    } else {
-      bytes += size;
-    }
-  }
-  return evictions;
-};
+// Withheld files are often minified bundles. Megabyte lines freeze the client layout.
+const WITHHELD_FILE_MAX_LINE_LENGTH = 1_000;
 const FILES_VIEWED_CACHE_CAPACITY = 128;
 const VIEWER_CACHE_CAPACITY = 32;
 
@@ -2677,10 +2671,13 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const diffUncached: PullRequestService["Service"]["diff"] = (input) =>
+  const diffUncached = (
+    input: PullRequestDiffInput,
+    forWithheldFiles: boolean,
+  ): Effect.Effect<ProviderDiffSlice, PullRequestError> =>
     requireProject(input).pipe(
       Effect.flatMap((project) =>
-        input.path !== undefined && project.api.capabilities.withheldFileDiff !== true
+        forWithheldFiles && project.api.capabilities.withheldFileDiff !== true
           ? Effect.fail(
               new PullRequestOperationError({
                 operation: "diff",
@@ -2694,7 +2691,7 @@ const make = Effect.gen(function* () {
                   repository: project.repository,
                   host: project.host,
                   number: input.number,
-                  ...(input.path === undefined ? {} : { path: input.path }),
+                  ...(forWithheldFiles ? { forWithheldFiles: true } : {}),
                   ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
                   ...(input.commit === undefined ? {} : { commit: input.commit }),
                 })
@@ -3599,15 +3596,13 @@ const make = Effect.gen(function* () {
           if (oldest !== undefined) held.delete(oldest);
         }
         held.set(key, { at, value });
-        for (const evicted of diffCacheEvictions(
-          Array.from(held, ([key, snapshot]) => [key, snapshot.value] as const),
-        )) {
-          held.delete(evicted);
-        }
         armDiffSweep();
       });
     const serve = <E>(key: string, read: Effect.Effect<PullRequestDiffResult, E>) => {
-      const recorded = read.pipe(Effect.tap((value) => record(key, value)));
+      const recorded = read.pipe(
+        Effect.tap((value) => record(key, value)),
+        Effect.ensuring(evictDiffs),
+      );
       return Effect.flatMap(Clock.currentTimeMillis, (now) => {
         const snapshot = held.get(key);
         if (snapshot === undefined || now - snapshot.at > staleMs) return recorded;
@@ -3621,7 +3616,7 @@ const make = Effect.gen(function* () {
       }
       return held.size;
     });
-    return { serve, dropExpired };
+    return { serve, dropExpired, held };
   })();
 
   const makeLastGoodRead = <A>(capacity: number) => {
@@ -4245,6 +4240,7 @@ const make = Effect.gen(function* () {
     changedFiles: detail.changedFiles,
     mergeability: detail.mergeability,
     ...(detail.rebaseRequired === undefined ? {} : { rebaseRequired: detail.rebaseRequired }),
+    ...(detail.headSha === undefined ? {} : { headSha: detail.headSha }),
     headBranch: detail.headBranch,
     baseBranch: detail.baseBranch,
     closedAt: detail.closedAt,
@@ -4438,34 +4434,41 @@ const make = Effect.gen(function* () {
 
   const diffCache = yield* Cache.makeWith(
     (key: string) => {
-      const [reference, cursor, commit, , path] = JSON.parse(key) as [
+      const [reference, cursor, commit, , , forWithheldFiles] = JSON.parse(key) as [
         string,
         string | null,
         string | null,
         string | null,
         string | null,
+        boolean,
       ];
-      return diffUncached({
-        ...refOfCacheKey(reference),
-        ...(path === null ? {} : { path }),
-        ...(cursor === null ? {} : { cursor }),
-        ...(commit === null ? {} : { commit }),
-      } as PullRequestDiffInput).pipe(
+      return diffUncached(
+        {
+          ...refOfCacheKey(reference),
+          ...(cursor === null ? {} : { cursor }),
+          ...(commit === null ? {} : { commit }),
+        },
+        forWithheldFiles,
+      ).pipe(
         observeRead,
-        Effect.tap(({ value, observedAt }) => {
-          // Keep the loader's epoch and read time if a refresh occurs during the provider read.
-          // One withheld file is not the page's file list.
-          if (path === null) {
+        Effect.map(({ value: { fullPatch, ...value }, observedAt }) => {
+          // Only pages establish membership for file-content reads.
+          if (!forWithheldFiles) {
             diffFiles.record(JSON.stringify([reference, cursor, commit]), value, observedAt);
           }
-          return Effect.void;
+          let index: ReturnType<typeof indexDiffFileSections> | undefined;
+          const fileSection =
+            (forWithheldFiles || fullPatch) && !value.truncated && value.nextCursor === null
+              ? (path: string) => (index ??= indexDiffFileSections(value.patch))(path)
+              : undefined;
+          return { value, observedAt, fileSection };
         }),
       );
     },
     {
       capacity: DIFF_CACHE_CAPACITY,
       timeToLive: (exit, key) => {
-        if (!Exit.isSuccess(exit)) return Duration.zero;
+        if (!Exit.isSuccess(exit) || !canCacheDiff(exit.value.value)) return Duration.zero;
         const commit = (JSON.parse(key) as ReadonlyArray<unknown>)[2];
         const ttl = Duration.toMillis(commit === null ? DIFF_CACHE_TTL : COMMIT_DIFF_CACHE_TTL);
         return Duration.millis(
@@ -4494,30 +4497,48 @@ const make = Effect.gen(function* () {
       if (held > 0) armDiffSweep();
     }),
   );
+  const evictDiffs = Cache.entries(diffCache).pipe(
+    Effect.flatMap((entries) => {
+      // Prefer fresh entries. The stale snapshot usually references the same result.
+      const retained = new Set<PullRequestDiffResult>();
+      let remaining = DIFF_CACHE_PATCH_BUDGET_BYTES;
+      const keep = (value: PullRequestDiffResult) => {
+        if (retained.has(value)) return true;
+        const bytes = value.patch.length * 2;
+        if (bytes > remaining) return false;
+        remaining -= bytes;
+        retained.add(value);
+        return true;
+      };
+      const evicted: string[] = [];
+      for (const [key, read] of Array.from(entries).toReversed()) {
+        if (!keep(read.value)) evicted.push(key);
+      }
+      for (const [key, snapshot] of Array.from(staleDiff.held).toReversed()) {
+        if (!keep(snapshot.value)) staleDiff.held.delete(key);
+      }
+      return Effect.forEach(evicted, (key) => Cache.invalidate(diffCache, key), { discard: true });
+    }),
+    Effect.uninterruptible,
+  );
   const readDiff = (input: PullRequestDiffInput) => {
-    const key = JSON.stringify([
-      refCacheKey(input),
-      input.cursor ?? null,
-      input.commit ?? null,
-      input.commit === undefined
-        ? (lastGoodSummary.peek(refCacheKey(input))?.updatedAt ?? null)
-        : null,
-      input.path ?? null,
-    ]);
-    const evictDiffs = Cache.entries(diffCache).pipe(
-      Effect.flatMap((entries) =>
-        Effect.forEach(
-          diffCacheEvictions(Array.from(entries, ([key, read]) => [key, read.value] as const)),
-          (evicted) => Cache.invalidate(diffCache, evicted),
-        ),
-      ),
-      Effect.uninterruptible,
-    );
+    const reference = refCacheKey(input);
+    const summary = input.commit === undefined ? lastGoodSummary.peek(reference) : undefined;
+    const keyFor = (forWithheldFiles: boolean) =>
+      JSON.stringify([
+        reference,
+        input.cursor ?? null,
+        input.commit ?? null,
+        summary?.updatedAt ?? null,
+        summary?.headSha ?? null,
+        forWithheldFiles,
+      ]);
+    const key = keyFor(input.path !== undefined);
     const read = Cache.get(diffCache, key).pipe(
       Effect.ensuring(evictDiffs),
       Effect.ensuring(Effect.sync(armDiffSweep)),
     );
-    return { key, read };
+    return { key, read, pageKey: keyFor(false) };
   };
   // A host reads a commit's diff from the repository, not from the change request, so a named
   // commit is forwarded only as the one oid the change request's own commit list gives for it.
@@ -4549,8 +4570,33 @@ const make = Effect.gen(function* () {
   const diff: PullRequestService["Service"]["diff"] = (input) =>
     withListedCommit("diff", input, activity).pipe(
       Effect.flatMap((input) => {
-        const { key, read } = readDiff(input);
-        return staleDiff.serve(key, read.pipe(Effect.map((read) => read.value)));
+        const { key, read, pageKey } = readDiff(input);
+        const path = input.path;
+        if (path === undefined)
+          return staleDiff.serve(key, read.pipe(Effect.map((read) => read.value)));
+        // Never store a slice: it can keep the entire backing patch alive after eviction.
+        return Cache.getSuccess(diffCache, pageKey).pipe(
+          Effect.flatMap((page) =>
+            Option.isSome(page) && page.value.fileSection !== undefined
+              ? Effect.succeed(page.value)
+              : read,
+          ),
+          Effect.flatMap(({ fileSection }) => {
+            const section = fileSection?.(path);
+            return section == null
+              ? Effect.fail(
+                  new PullRequestOperationError({
+                    operation: "diff",
+                    detail: "The host's diff does not include this file.",
+                  }),
+                )
+              : Effect.succeed({
+                  patch: truncateLongDiffLines(section, WITHHELD_FILE_MAX_LINE_LENGTH),
+                  truncated: false,
+                  nextCursor: null,
+                });
+          }),
+        );
       }),
     );
 

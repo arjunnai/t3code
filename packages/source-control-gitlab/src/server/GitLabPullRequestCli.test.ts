@@ -863,44 +863,19 @@ layer("GitLabPullRequestCli.layer", (it) => {
     }),
   );
 
-  it.effect("reads one withheld file's section from the merge request's raw diff", () =>
+  it.effect("reads the whole raw diff once for withheld files", () =>
     Effect.gen(function* () {
-      mockedExecute.mockReturnValueOnce(
-        Effect.succeed(
-          output(
-            [
-              "diff --git a/src/a.ts b/src/a.ts",
-              "--- a/src/a.ts",
-              "+++ b/src/a.ts",
-              "@@ -1 +1 @@",
-              "-a",
-              "+b",
-              "diff --git a/src/huge.txt b/src/huge.txt",
-              "new file mode 100644",
-              "--- /dev/null",
-              "+++ b/src/huge.txt",
-              "@@ -0,0 +1,2 @@",
-              "+one",
-              "+two",
-              "",
-            ].join("\n"),
-          ),
-        ),
-      );
+      const patch =
+        "diff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/b b/b\n@@ -1 +1 @@\n-c\n+d\n";
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(patch)));
       const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
-
-      const diff = yield* cli.getMergeRequestDiff({
-        cwd: "/w",
-        repository: "acme/web",
-        number: 7,
-        path: "src/huge.txt",
-      });
-
+      const ref = { cwd: "/w", repository: "acme/web", number: 7, forWithheldFiles: true } as const;
+      const diff = yield* cli.getMergeRequestDiff(ref);
       expect(argsOfCall(0)[1]).toBe("projects/acme%2Fweb/merge_requests/7/raw_diffs");
-      assert.strictEqual(
-        diff.patch,
-        "diff --git a/src/huge.txt b/src/huge.txt\nnew file mode 100644\n--- /dev/null\n+++ b/src/huge.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n",
-      );
+      assert.strictEqual(diff.patch, patch);
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(patch, true)));
+      const error = yield* Effect.flip(cli.getMergeRequestDiff(ref));
+      assert.strictEqual(error._tag, "GitLabMergeRequestReadError");
     }),
   );
 

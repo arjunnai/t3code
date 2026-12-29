@@ -1,9 +1,5 @@
 import { isCommitSha, normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
-import {
-  diffFileSection,
-  truncateLongDiffLines,
-} from "@t3tools/source-control-core/server/diffFileRevisions";
 import { removeAgentCredits } from "@t3tools/source-control-core/server/mergeMessage";
 import { KnownWorkflowRuns, makeChecksRevalidator } from "./gitHubConditionalChecks.ts";
 import { runGitHubStackAction, type GitHubStackActionError } from "./githubStackActions.ts";
@@ -515,8 +511,6 @@ const decodePullRequestActionStateEnterprise = Schema.decodeUnknownEffect(
 /** A large pull request can produce a multi-megabyte patch; past this it is truncated. */
 const DIFF_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const WITHHELD_FILE_DIFF_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
-// Withheld files are mostly minified bundles; megabyte lines would freeze the client's layout.
-const WITHHELD_FILE_MAX_LINE_LENGTH = 1_000;
 const DIFF_TIMEOUT = Duration.seconds(60);
 const DIFF_FILE_MAX_OUTPUT_BYTES = 1024 * 1024;
 
@@ -635,6 +629,7 @@ export interface GitHubPullRequestSearchBatch {
 }
 
 export interface GitHubPullRequestDiffSlice {
+  readonly fullPatch?: true;
   readonly patch: string;
   /** Hunks were withheld within this slice. */
   readonly truncated: boolean;
@@ -829,7 +824,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly number: number;
       readonly cursor?: string | undefined;
       readonly commit?: string | undefined;
-      readonly path?: string | undefined;
+      readonly forWithheldFiles?: true;
     }) => Effect.Effect<GitHubPullRequestDiffSlice, GitHubPullRequestApiError>;
 
     readonly getPullRequestDiffFileContents: (input: {
@@ -3356,32 +3351,25 @@ export const make = Effect.gen(function* () {
           maxResponseBytes,
           timeout: DIFF_TIMEOUT,
         });
-      // GitHub has no per-file diff, so a withheld file is cut from the whole patch here and
-      // only its section reaches the client.
-      if (input.path !== undefined) {
-        const path = input.path;
+      const complete = (patch: string): GitHubPullRequestDiffSlice => ({
+        patch,
+        fullPatch: true,
+        truncated: false,
+        nextCursor: null,
+      });
+      if (input.forWithheldFiles) {
         return fullDiff(WITHHELD_FILE_DIFF_MAX_OUTPUT_BYTES).pipe(
-          Effect.flatMap((response) => {
-            const section = response.truncated ? null : diffFileSection(response.body, path);
-            if (section === null) {
-              return Effect.fail(
-                readError(
-                  input.cwd,
-                  "getPullRequestDiff",
-                  new Error(
-                    response.truncated
-                      ? `The diff for ${path} is too large to load.`
-                      : `GitHub's diff does not include ${path}.`,
+          Effect.flatMap((response) =>
+            response.truncated
+              ? Effect.fail(
+                  readError(
+                    input.cwd,
+                    "getPullRequestDiff",
+                    new Error("The diff is too large to load."),
                   ),
-                ),
-              );
-            }
-            return Effect.succeed({
-              patch: truncateLongDiffLines(section, WITHHELD_FILE_MAX_LINE_LENGTH),
-              truncated: false,
-              nextCursor: null,
-            });
-          }),
+                )
+              : Effect.succeed(complete(response.body)),
+          ),
         );
       }
       if (input.cursor !== undefined) {
@@ -3403,9 +3391,7 @@ export const make = Effect.gen(function* () {
       }
       return fullDiff(DIFF_MAX_OUTPUT_BYTES).pipe(
         Effect.flatMap((response) =>
-          response.truncated
-            ? readableFirstPage()
-            : Effect.succeed({ patch: response.body, truncated: false, nextCursor: null }),
+          response.truncated ? readableFirstPage() : Effect.succeed(complete(response.body)),
         ),
         // Above 300 changed files (or about 20,000 lines), GitHub returns 406; use the paged
         // files API. That refusal also covers a single file's read, so none is offered.

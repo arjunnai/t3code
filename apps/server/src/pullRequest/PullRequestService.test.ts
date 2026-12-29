@@ -25,6 +25,8 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { driver as githubDriver } from "@t3tools/source-control-github/server/driver";
 import { driver as bitbucketDriver } from "@t3tools/source-control-bitbucket/server/driver";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -2137,6 +2139,165 @@ it.effect("fills in the line counts for the rows it is given", () =>
         deletions: 3,
       },
     ]);
+  }),
+);
+
+it.effect("shares one GitHub patch across withheld files and upgrades a capped main read", () =>
+  Effect.gen(function* () {
+    const gets: string[] = [];
+    const paths = Array.from({ length: 20 }, (_, index) => `file-${index}.ts`);
+    const section = (path: string) =>
+      `diff --git a/${path} b/${path}\n@@ -1 +1 @@\n-old\n+${path}\n`;
+    const patch = paths.map(section).join("");
+    const { pullRequests } = yield* githubDriver.make.pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request, url) =>
+          Effect.gen(function* () {
+            assert.strictEqual(request.method, "GET");
+            gets.push(url.pathname);
+            yield* Effect.yieldNow;
+            const response = url.pathname.endsWith("/files")
+              ? Response.json([])
+              : new Response(
+                  url.pathname.endsWith("/2")
+                    ? `diff --git a/big b/big\n@@ -1 +1 @@\n+${"x".repeat(8 * 1024 * 1024)}\n${patch}`
+                    : patch,
+                );
+            return HttpClientResponse.fromWeb(request, response);
+          }),
+        ),
+      ),
+    );
+    assert.isNotNull(pullRequests);
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [pullRequests],
+    });
+    const ref = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 };
+    const file = (path: string) =>
+      service.diff({ ...ref, path }).pipe(
+        Effect.map((result) =>
+          assert.deepStrictEqual(result, {
+            patch: section(path),
+            truncated: false,
+            nextCursor: null,
+          }),
+        ),
+      );
+    yield* Effect.forEach(paths.slice(0, 10), file, { concurrency: "unbounded" });
+    assert.deepStrictEqual(gets, ["/repos/acme/web/pulls/1"]);
+    yield* Effect.forEach(paths.slice(10), file);
+    assert.strictEqual(gets.length, 1);
+    ref.number = 2;
+    assert.isTrue((yield* service.diff(ref)).withheldFilesReadable);
+    yield* Effect.forEach(paths, file, { concurrency: "unbounded" });
+    assert.deepStrictEqual(gets.slice(1), [
+      "/repos/acme/web/pulls/2",
+      "/repos/acme/web/pulls/2/files",
+      "/repos/acme/web/pulls/2",
+    ]);
+    ref.number = 3;
+    assert.deepStrictEqual(yield* service.diff(ref), { patch, truncated: false, nextCursor: null });
+    yield* file(paths[0]!);
+    assert.deepStrictEqual(gets.slice(4), ["/repos/acme/web/pulls/3"]);
+  }).pipe(
+    Effect.provideService(HostProcess.Environment, { GH_TOKEN: "test-token" }),
+    Effect.provide(
+      Layer.mergeAll(
+        TestSourceControlHost.layer({
+          process: { run: () => Effect.succeed(TestSourceControlHost.processOutput("")) },
+        }),
+        NodeServices.layer,
+        NodeCrypto.layer,
+        SourceControlRateLimit.layer,
+        FeatureFlags.layerTest(),
+        ConfigProvider.layer(ConfigProvider.fromUnknown({})),
+      ),
+    ),
+  ),
+);
+
+it.effect("isolates withheld patches by head, update, cursor and listed commit", () =>
+  Effect.gen(function* () {
+    const a = "a".repeat(40);
+    const b = "b".repeat(40);
+    let headSha = a;
+    let updatedAt = "2026-07-02T00:00:00Z";
+    const reads: Array<string | undefined> = [];
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakePullRequestProvider("github", {
+          ...activityListing(a, b),
+          getChangeRequest: () =>
+            Effect.succeed({ ...hostedChangeRequest("body"), updatedAt, headSha }),
+          getChangeRequestSummary: () =>
+            Effect.succeed({ ...changeRequest(1, updatedAt), headSha }),
+          getDiff: ({ commit }) =>
+            Effect.sync(() => {
+              reads.push(commit);
+              return {
+                patch: `diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+${reads.length}\n`,
+                truncated: false,
+                nextCursor: null,
+              };
+            }),
+        }),
+      ],
+    });
+    const ref = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 };
+    const file = { ...ref, path: "a" };
+    const refresh = () => service.summary(ref, { bypassCache: true });
+    yield* refresh();
+    assert.match((yield* service.diff(file)).patch, /\+1\n$/);
+    headSha = b;
+    yield* service.detail(ref);
+    assert.match((yield* service.diff(file)).patch, /\+2\n$/);
+    updatedAt = "2026-07-02T00:01:00Z";
+    yield* refresh();
+    assert.match((yield* service.diff(file)).patch, /\+3\n$/);
+    yield* service.diff({ ...file, cursor: "2" });
+    yield* service.diff({ ...file, commit: a });
+    yield* service.diff({ ...file, commit: b });
+    yield* service.diff({ ...file, commit: a.slice(0, 7) });
+    assert.deepStrictEqual(reads, [undefined, undefined, undefined, undefined, a, b]);
+    yield* Effect.flip(service.diff({ ...file, path: "missing" }));
+    assert.strictEqual(reads.length, 6);
+  }),
+);
+
+it.effect("shares the UTF-16 patch budget between stale pages and fresh withheld reads", () =>
+  Effect.gen(function* () {
+    const reads: number[] = [];
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakePullRequestProvider("github", {
+          getDiff: ({ number }) =>
+            Effect.sync(() => {
+              reads.push(number);
+              return {
+                patch: `diff --git a/a b/a\n@@ -1 +1 @@\n-${reads.length}\n+${"x".repeat(6 * 1024 * 1024)}\n`,
+                truncated: false,
+                nextCursor: null,
+              };
+            }),
+        }),
+      ],
+    });
+    const ref = { projectId: "p1" as ProjectId, repository: "acme/web", number: 4 };
+    const file = (number: number) => service.diff({ ...ref, number, path: "a" });
+    yield* service.diff(ref);
+    yield* TestClock.adjust("61 seconds");
+    expect((yield* file(1)).patch).toContain(`+${"x".repeat(1000)} …[6,290,456 more characters]`);
+    yield* file(2);
+    yield* file(3);
+    yield* file(2);
+    yield* file(1);
+    // A separately budgeted stale page would immediately return the first patch here.
+    assert.include((yield* service.diff(ref)).patch, "\n-6\n");
+    assert.deepStrictEqual(reads, [4, 1, 2, 3, 1, 4]);
   }),
 );
 
