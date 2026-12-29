@@ -55,6 +55,33 @@ export function parseIndex(bytes: Uint8Array): ParsedIndex | null {
   return scan === null || scan.flagged ? null : { bytes, entries: scan.entries };
 }
 
+/**
+ * Worktree sizes for unchanged paths come from the index, even behind clean filters.
+ * Zero can mean a missing stat or a racy entry. The caller also checks modified paths.
+ */
+export function indexSizeCandidates(
+  bytes: Uint8Array,
+  limit: number,
+  prefix: string,
+  maxPathChars: number,
+): string[] | null {
+  const cursor = openIndex(bytes);
+  if (!cursor) return null;
+  const paths: string[] = [];
+  let length = 0;
+  while (cursor.index < cursor.count) {
+    if (!advanceIndexEntry(cursor, true) || cursor.flagged) return null;
+    const size = cursor.view.getUint32(cursor.entryOffset + 36);
+    if (size !== 0 && size <= limit) continue;
+    const name = decoder.decode(bytes.subarray(cursor.nameStart, cursor.nameEnd));
+    if (!name.startsWith(prefix)) continue;
+    length += name.length + 1;
+    if (length > maxPathChars) return null;
+    paths.push(name.slice(prefix.length));
+  }
+  return validateIndexExtensions(cursor, UNSAFE_EXTENSIONS) ? paths : null;
+}
+
 export interface IndexMetadata {
   readonly flagged: boolean;
   readonly hasGitlinks: boolean;

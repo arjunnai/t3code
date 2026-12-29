@@ -40,6 +40,7 @@ import { splitFilePathPosition } from "@t3tools/shared/fileLinks";
 import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import { IN_PROCESS_INDEX_MAX_BYTES, indexSizeCandidates } from "../vcs/gitIndexStat.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import {
   type IgnoreDecision,
@@ -1689,6 +1690,11 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
     .map((entry) => toPosixPath(entry, hostIsWindows));
 });
 
+function indexStamp(info: FileSystem.File.Info): string | null {
+  if (Option.isNone(info.ino) || Option.isNone(info.mtime)) return null;
+  return [info.dev, info.ino.value, info.size, info.mtime.value.getTime()].join(":");
+}
+
 function isOversizedForGitGrep(absolutePath: string): boolean {
   try {
     const info = NodeFS.lstatSync(absolutePath, { throwIfNoEntry: false });
@@ -1907,25 +1913,87 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     );
     if (progress?.ok && !progress.value.isScanning && progress.value.isWarmupComplete) {
       contentIndexPending = false;
+      yield* clearGrepIndex;
     }
     return !contentIndexPending;
   });
 
-  // The pathspecs that keep one git grep pass away from every file over the size cap. With
-  // `--untracked`, git grep reads each file from disk, tracked or not, so the files `ls-files`
-  // names with `listArgs` are measured on disk. None when they cannot be listed or the pathspecs
-  // would not fit on a command line: git would read an unmeasured file whole.
+  // Git resolves gitfiles to their worktree index. Index names are repository-relative,
+  // whereas ls-files and grep name files relative to the search directory.
+  const readGrepIndex = Effect.fn("WorkspaceSearchIndex.readGrepIndex")(
+    function* () {
+      const result = yield* vcsProcess.run({
+        operation: "WorkspaceSearchIndex.grepIndex",
+        command: "git",
+        args: [
+          ...VcsProcess.WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+          "rev-parse",
+          "--show-prefix",
+          "--git-path",
+          "index",
+        ],
+        cwd,
+        maxOutputBytes: GIT_GREP_MAX_EXCLUDE_CHARS,
+      });
+      if (result.stdoutTruncated || result.stdoutInvalidUtf8) return null;
+      const [prefix, location, end, extra] = result.stdout.split("\n");
+      if (prefix === undefined || !location || end !== "" || extra !== undefined) return null;
+      const indexPath = path.resolve(cwd, location);
+      const file = yield* fileSystem.open(indexPath);
+      const info = yield* file.stat;
+      const stamp = indexStamp(info);
+      if (
+        !stamp ||
+        info.type !== "File" ||
+        info.size < 44n ||
+        info.size > IN_PROCESS_INDEX_MAX_BYTES
+      ) {
+        return null;
+      }
+      const contents = yield* file.readAlloc(Number(info.size));
+      if (Option.isNone(contents) || contents.value.length !== Number(info.size)) return null;
+      const candidates = indexSizeCandidates(
+        contents.value,
+        GIT_GREP_MAX_FILE_BYTES,
+        prefix,
+        GIT_GREP_MAX_EXCLUDE_CHARS,
+      );
+      return candidates && { indexPath, candidates, stamp };
+    },
+    Effect.scoped,
+    Effect.orElseSucceed(() => null),
+  );
+  const [grepIndex, clearGrepIndex] = yield* Effect.cachedInvalidateWithTTL(
+    readGrepIndex(),
+    "5 seconds",
+  );
+
+  const currentIndexStamp = Effect.fn("WorkspaceSearchIndex.currentIndexStamp")(
+    (indexPath: string) => fileSystem.stat(indexPath),
+    Effect.map(indexStamp),
+    Effect.orElseSucceed(() => null),
+  );
+
+  // Recheck candidates on disk: a large indexed path can have shrunk, and a small one can
+  // have grown without git add. Unsupported indexes use the full, sliced scan.
   const listOversizedGitGrepExcludes = Effect.fn(
     "WorkspaceSearchIndex.listOversizedGitGrepExcludes",
-  )(function* (listArgs: ReadonlyArray<string>) {
-    const relativePaths = new Set<string>();
+  )(function* (listArgs: ReadonlyArray<string>, candidates: ReadonlyArray<string> | null) {
+    const relativePaths = new Set<string>(candidates);
     // Paths are read as they stream, so no output cap bounds the number of files.
     let pending: Uint8Array = new Uint8Array();
     const listing = yield* vcsProcess
       .run({
         operation: "WorkspaceSearchIndex.gitGrepSizeScan",
         command: "git",
-        args: ["-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "-z", ...listArgs],
+        args: [
+          ...VcsProcess.WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+          "ls-files",
+          candidates === null ? "--cached" : "--modified",
+          "--others",
+          "-z",
+          ...listArgs,
+        ],
         cwd,
         allowNonZeroExit: true,
         timeoutMs: 30_000,
@@ -1948,7 +2016,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
 
     // Synchronous lstat is several times faster than queueing each call on the thread pool, and
-    // every warmup search pays for this scan; it runs in short slices so other work still gets in.
+    // a fallback scan runs in short slices so other work still gets in.
     const excludes: Array<string> = [];
     let length = 0;
     let sliceEnd = performance.now() + GIT_GREP_STAT_SLICE_MS;
@@ -1969,7 +2037,20 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   // Like ripgrep and fff, a `.ignore` re-include overrules Git's ignore rules, which git grep's
   // standard excludes cannot express, so those paths are grepped in a second pass.
   const planGitGrepPasses = Effect.fn("WorkspaceSearchIndex.planGitGrepPasses")(function* () {
-    const mainExcludes = yield* listOversizedGitGrepExcludes(["--exclude-standard"]);
+    let index = yield* grepIndex;
+    if (index && (yield* currentIndexStamp(index.indexPath)) !== index.stamp) {
+      yield* clearGrepIndex;
+      index = yield* grepIndex;
+    }
+    let mainExcludes = yield* listOversizedGitGrepExcludes(
+      ["--exclude-standard"],
+      index?.candidates ?? null,
+    );
+    // A concurrent git add can move a large path out of --modified during the scan.
+    if (index && (yield* currentIndexStamp(index.indexPath)) !== index.stamp) {
+      yield* clearGrepIndex;
+      mainExcludes = yield* listOversizedGitGrepExcludes(["--exclude-standard"], null);
+    }
     if (Option.isNone(mainExcludes)) return Option.none<GitGrepPasses>();
     const main: GitGrepPass = {
       extraArgs: [],
@@ -1977,7 +2058,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     };
     const reincluded = reincludedPaths.map((relativePath) => `:(literal)${relativePath}`);
     if (reincluded.length === 0) return Option.some<GitGrepPasses>({ main });
-    const reincludedExcludes = yield* listOversizedGitGrepExcludes(["--", ...reincluded]);
+    const reincludedExcludes = yield* listOversizedGitGrepExcludes(["--", ...reincluded], null);
     if (Option.isNone(reincludedExcludes)) return Option.none<GitGrepPasses>();
     return Option.some<GitGrepPasses>({
       main,
@@ -1987,9 +2068,6 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       },
     });
   });
-
-  // Searches that arrive together share one scan; nothing is kept once it ends.
-  const sharedGitGrepPasses = yield* Effect.cachedWithTTL(planGitGrepPasses(), 0);
 
   const runGitGrep = Effect.fn("WorkspaceSearchIndex.runGitGrep")(function* (
     pattern: string,
@@ -2009,8 +2087,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         args: [
           "-c",
           "core.quotePath=false",
-          "-c",
-          "core.fsmonitor=false",
+          ...VcsProcess.WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
           "-c",
           "grep.column=false",
           "-c",
@@ -2095,8 +2172,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     // fff. A lone word only filters in regex mode.
     const words = input.query.trim().split(/\s+/);
     if (words.length > 1 && words.some(isGrepFilterWord)) return Option.none();
-    // Sized once per search: the regex runs below read the same files.
-    const passes = yield* sharedGitGrepPasses;
+    // A new search may follow an edit before the watcher fires or an earlier scan completes.
+    // Only the regex runs within this search can share the modified and untracked checks.
+    const passes = yield* planGitGrepPasses();
     if (Option.isNone(passes)) return Option.none();
     // Git's -i follows the host locale. Use the ready index's explicit folds for accented literals.
     const foldedLiteral =
@@ -2852,6 +2930,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           }),
       );
       contentIndexPending = false;
+      yield* clearGrepIndex;
     }
     const wholeWordPrefilter = wholeWordQuery
       ? buildWholeWordPrefilter(input, wholeWordQuery)
