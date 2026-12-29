@@ -620,14 +620,6 @@ export const make = Effect.gen(function* () {
           additions: file.additions ?? 0,
           deletions: file.deletions ?? 0,
         }));
-      if (input.path !== undefined) {
-        const section = sections.get(input.path);
-        return {
-          patch: section ?? "",
-          truncated: section === undefined && diff.truncated === true,
-          nextCursor: null,
-        };
-      }
       return {
         patch: diff.patch,
         truncated: diff.truncated === true || omittedFileStats.length > 0,

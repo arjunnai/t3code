@@ -1,9 +1,5 @@
 import { removeAgentCredits } from "@t3tools/source-control-core/server/mergeMessage";
 import { isCommitSha } from "@t3tools/source-control-core/server/pullRequestUtils";
-import {
-  diffFileSection,
-  truncateLongDiffLines,
-} from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -363,8 +359,6 @@ const CONVERSATION_PAGES = 10;
 const DIFF_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const DIFF_TIMEOUT_MS = 60_000;
 const WITHHELD_FILE_DIFF_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
-// Withheld files are often generated or minified, where one line can be megabytes.
-const WITHHELD_FILE_MAX_LINE_LENGTH = 1_000;
 const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 const DIFF_FILE_MAX_OUTPUT_BYTES = 1024 * 1024;
 // REST list rows carry full descriptions, so a page can pass the 1 MB default output cap.
@@ -524,8 +518,7 @@ export class GitLabPullRequestCli extends Context.Service<
       readonly number: number;
       readonly cursor?: string | undefined;
       readonly commit?: string | undefined;
-      /** Reads one file a page withheld as too large; ignores `cursor`. */
-      readonly path?: string | undefined;
+      readonly forWithheldFiles?: true;
     }) => Effect.Effect<GitLabMergeRequestDiffSlice, GitLabPullRequestCliError>;
 
     readonly getMergeRequestDiffFileContents: (input: {
@@ -1930,15 +1923,13 @@ export const make = Effect.gen(function* () {
       decode: decodeMergeRequestFileStatsJson,
     });
 
-  // GitLab has no per-file diff, so a withheld file is cut from the whole raw diff here and
-  // only its section reaches the client. `/raw_diffs` needs GitLab 17.9 or newer.
+  // `/raw_diffs` needs GitLab 17.9 or newer.
   const withheldFileDiff = (input: {
     readonly cwd: string;
     readonly host?: string | undefined;
     readonly repository: string;
     readonly number: number;
     readonly commit?: string | undefined;
-    readonly path: string;
   }): Effect.Effect<GitLabMergeRequestDiffSlice, GitLabPullRequestCliError> => {
     const readError = (message: string) =>
       new GitLabMergeRequestReadError({
@@ -1957,22 +1948,11 @@ export const make = Effect.gen(function* () {
       maxOutputBytes: WITHHELD_FILE_DIFF_MAX_OUTPUT_BYTES,
       timeoutMs: DIFF_TIMEOUT_MS,
     }).pipe(
-      Effect.flatMap((result) => {
-        const section = result.stdoutTruncated ? null : diffFileSection(result.stdout, input.path);
-        return section === null
-          ? Effect.fail(
-              readError(
-                result.stdoutTruncated
-                  ? `The diff for ${input.path} is too large to load.`
-                  : `GitLab's diff does not include ${input.path}.`,
-              ),
-            )
-          : Effect.succeed({
-              patch: truncateLongDiffLines(section, WITHHELD_FILE_MAX_LINE_LENGTH),
-              truncated: false,
-              nextCursor: null,
-            });
-      }),
+      Effect.flatMap((result) =>
+        result.stdoutTruncated
+          ? Effect.fail(readError("The diff is too large to load."))
+          : Effect.succeed({ patch: result.stdout, truncated: false, nextCursor: null }),
+      ),
     );
   };
 
@@ -2697,8 +2677,8 @@ export const make = Effect.gen(function* () {
         number: input.number,
         ...(input.commit === undefined ? {} : { commit: input.commit }),
       };
-      if (input.path !== undefined) {
-        return yield* withheldFileDiff({ ...target, path: input.path });
+      if (input.forWithheldFiles) {
+        return yield* withheldFileDiff(target);
       }
       const page = input.cursor === undefined ? 1 : diffCursorPage(input.cursor);
       if (page === null)

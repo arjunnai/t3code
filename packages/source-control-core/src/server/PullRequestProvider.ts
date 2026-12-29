@@ -314,6 +314,8 @@ export interface ProviderChangeRequestActivity extends PullRequestActivity {
 }
 
 export interface ProviderDiffSlice {
+  /** Only a raw patch, never a page reconstructed from file metadata, can supply withheld files. */
+  readonly fullPatch?: true;
   readonly patch: string;
   /** Content was omitted within this slice. */
   readonly truncated: boolean;
@@ -607,7 +609,7 @@ export interface PullRequestProviderApi {
       readonly number: number;
       readonly cursor?: string | undefined;
       readonly commit?: string | undefined;
-      readonly path?: string | undefined;
+      readonly forWithheldFiles?: true;
     },
   ) => Effect.Effect<ProviderDiffSlice, PullRequestProviderError>;
 

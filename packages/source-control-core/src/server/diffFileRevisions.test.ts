@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 
 import {
-  diffFileSection,
+  indexDiffFileSections,
   parseDiffFilePaths,
   parseDiffFileRevisions,
   truncateLongDiffLines,
@@ -150,7 +150,7 @@ describe("parseDiffFilePaths", () => {
   });
 });
 
-describe("diffFileSection", () => {
+describe("indexDiffFileSections", () => {
   it("picks a file by where it ends up, so a swapped rename is not read as its partner", () => {
     const aToB = patchOf("diff --git a/a.ts b/b.ts", "rename from a.ts", "rename to b.ts");
     const bToA = patchOf("diff --git a/b.ts b/a.ts", "rename from b.ts", "rename to a.ts");
@@ -160,9 +160,9 @@ describe("diffFileSection", () => {
       "--- a/gone.ts",
       "+++ /dev/null",
     );
-    const patch = `${aToB}${bToA}${gone}`;
-    assert.strictEqual(diffFileSection(patch, "a.ts"), bToA);
-    assert.strictEqual(diffFileSection(patch, "gone.ts"), gone);
+    const section = indexDiffFileSections(`${aToB}${bToA}${gone}`);
+    assert.strictEqual(section("a.ts"), bToA);
+    assert.strictEqual(section("gone.ts"), gone);
     const link = patchOf(
       "diff --git a/gone.ts b/gone.ts",
       "new file mode 120000",
@@ -171,6 +171,6 @@ describe("diffFileSection", () => {
       "@@ -0,0 +1 @@",
       "+target.ts",
     );
-    assert.strictEqual(diffFileSection(gone + link + aToB, "gone.ts"), gone + link);
+    assert.strictEqual(indexDiffFileSections(gone + link + aToB)("gone.ts"), gone + link);
   });
 });
