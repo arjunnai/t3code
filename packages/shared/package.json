@@ -199,6 +199,7 @@
     "./mcpApp": "./src/mcpApp.ts",
     "./atomicWrite": "./src/atomicWrite.ts",
     "./mcpResponsePayloads": "./src/mcpResponsePayloads.ts",
+    "./mcpResponsePayloadsCore": "./src/mcpResponsePayloadsCore.ts",
     "./PtyAdapter": "./src/PtyAdapter.ts",
     "./markdownMath": "./src/markdownMath.ts",
     "./markdownDisplayMath": "./src/markdownDisplayMath.ts",

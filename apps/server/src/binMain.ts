@@ -1,5 +1,3 @@
-import { enableCliCompileCache } from "./cliCompileCache.ts";
-
 // Packaged builds load this graph with require(esm): top-level await anywhere in it breaks them.
 // ACP agents spawn `acp-mcp-bridge` per session and `acp-mcp-call` per tool call, so those fast
 // paths dispatch before the full CLI module graph (seconds of evaluation) loads.
@@ -9,6 +7,13 @@ export async function runCliCommand() {
     // SSH setup probes the installed version; it needs neither the socket guards nor Effect.
     const { printCliVersion } = await import("./cliVersion.ts");
     printCliVersion();
+    return;
+  }
+  if (command === "acp-mcp-bridge" || command === "acp-mcp-call") {
+    // Spawned per ACP session and per fallback tool call. This graph has no Effect or outbound
+    // socket code, so it skips the socket guards, native imports, and compile cache setup.
+    const { runAcpMcpCliFastPath } = await import("./mcp/AcpMcpBridgeCore.ts");
+    await runAcpMcpCliFastPath(command, process.argv.slice(3));
     return;
   }
   // Install the socket guards before importing code that can open outbound connections.
@@ -38,17 +43,13 @@ export async function runCliCommand() {
     }
   } else if (command === "__service-preflight") {
     // The launcher checks the staged runtime again on the user's restart path.
+    const { enableCliCompileCache } = await import("./cliCompileCache.ts");
     enableCliCompileCache();
     const { runServicePreflightCli } = await import("./cli/servicePreflight.ts");
     runServicePreflightCli(process.argv.slice(3));
   } else if (command === "__managed-chatgpt-token") {
     const { runManagedChatGptTokenCli } = await import("./cli/managedChatGptToken.ts");
     await runManagedChatGptTokenCli(process.argv.slice(3));
-  } else if (command === "acp-mcp-bridge" || command === "acp-mcp-call") {
-    // Spawned per ACP session and per fallback tool call, so reuse the compiled Effect chunks.
-    enableCliCompileCache();
-    const { runAcpMcpCliFastPath } = await import("./mcp/AcpMcpStdioBridge.ts");
-    await runAcpMcpCliFastPath(command, process.argv.slice(3));
   } else if (command === "__shell-open") {
     const { runWindowsShellOpenWorker } = await import("./process/windowsShellOpenWorker.ts");
     runWindowsShellOpenWorker();
@@ -72,6 +73,7 @@ export async function runCliCommand() {
     ]);
     await runCursorSdkWorker(NodeServices.layer);
   } else {
+    const { enableCliCompileCache } = await import("./cliCompileCache.ts");
     enableCliCompileCache();
     // Windows desktop launches without stdin; attach before reading, except on fast paths using pipes.
     const { attachConsoleStdin } = await import("./cli/consoleStdin.ts");
