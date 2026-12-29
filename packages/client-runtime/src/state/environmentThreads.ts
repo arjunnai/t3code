@@ -401,9 +401,15 @@ export const saveLatestThreadPage = Effect.fn("EnvironmentThreads.saveLatestThre
   return saved ? page : undefined;
 });
 
+interface ThreadReaders {
+  count: number;
+  deferredWakeup: Queue.Queue<void> | undefined;
+}
+
 export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make")(function* (
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
+  readers?: ThreadReaders,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
@@ -1199,6 +1205,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     Effect.sync(() => {
       attempt = undefined;
       catchUp = [];
+      if (readers) readers.deferredWakeup = undefined;
     }),
   );
   // Keep this per-batch streaming path untraced for the same reason as applyEventsLocked.
@@ -1758,10 +1765,20 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     Effect.forkScoped,
   );
 
+  const resubscribes = yield* Queue.unbounded<void>();
   const foregroundResubscriptions = Option.match(wakeups, {
     onNone: () => Stream.never,
     onSome: (service) =>
-      service.changes.pipe(Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup)),
+      service.changes.pipe(
+        Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup),
+        Stream.filter(() => {
+          if (readers?.count !== 0) return true;
+          // Keep the live tail until a reader opens the thread. Any intervening retry or
+          // replacement session already catches up from the cursor and clears this request.
+          readers.deferredWakeup = resubscribes;
+          return false;
+        }),
+      ),
   });
 
   // Only the first subscription after a warm live resume keeps the retained
@@ -1778,8 +1795,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       (yield* Ref.get(socketOnlyOpen)) && Option.isNone((yield* SubscriptionRef.get(state)).data)
     );
   });
-  // A stream defect parks the subscription until something resubscribes it.
-  const resubscribes = yield* Queue.unbounded<void>();
   // A resumed replay that dies (an event this client cannot decode) dies the same
   // way from the same cursor, so later attempts reload the full snapshot until one applies.
   const resuming = yield* Ref.make(false);
@@ -2015,10 +2030,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 export class EnvironmentThreads extends Context.Service<
   EnvironmentThreads,
   {
-    /** With onlyIfOpen, leave an unopened thread alone and return an empty stream. */
+    /**
+     * With onlyIfOpen, leave an unopened thread alone and return an empty stream.
+     * A keep-alive alone defers foreground refresh until the next reader joins.
+     */
     readonly changes: (
       ref: ScopedThreadRef,
-      options?: { readonly onlyIfOpen: boolean },
+      options?: { readonly onlyIfOpen?: boolean; readonly keepAlive?: boolean },
     ) => Stream.Stream<EnvironmentThreadState>;
     /**
      * Loads the open thread's earlier history, or with `workAnchorId` that fold's deferred work
@@ -2136,16 +2154,20 @@ const make = Effect.gen(function* () {
           ? EMPTY_ENVIRONMENT_THREAD_STATE
           : cachedThreadState(resume.snapshot.state),
       );
+      const readers: ThreadReaders = { count: 0, deferredWakeup: undefined };
       yield* followStreamInEnvironment(
         environmentId,
         Stream.unwrap(
-          makeEnvironmentThreadState(threadId, resume).pipe(Effect.map(SubscriptionRef.changes)),
+          makeEnvironmentThreadState(threadId, resume, readers).pipe(
+            Effect.map(SubscriptionRef.changes),
+          ),
         ),
         {
           onRemoved: Stream.fromEffect(
             Effect.sync(() => {
               resume.snapshot = undefined;
               resume.owner = undefined;
+              readers.deferredWakeup = undefined;
               return EMPTY_ENVIRONMENT_THREAD_STATE;
             }),
           ),
@@ -2154,7 +2176,7 @@ const make = Effect.gen(function* () {
         Stream.runForEach((next) => SubscriptionRef.set(state, next)),
         Effect.forkScoped,
       );
-      return state;
+      return { state, readers };
     }),
     // A thread's subscription and its large projection go when its last reader leaves.
     idleTimeToLive: 0,
@@ -2162,16 +2184,30 @@ const make = Effect.gen(function* () {
   return EnvironmentThreads.of({
     changes: (ref, options) => {
       const key = threadKey(ref);
-      if (!options?.onlyIfOpen)
-        return Stream.unwrap(Effect.map(RcMap.get(states, key), SubscriptionRef.changes));
       return Stream.unwrap(
-        Effect.map(
-          RcMap.getOption(states, key),
-          Option.match({
-            onNone: () => Stream.empty,
-            onSome: (state) => SubscriptionRef.changes(state),
-          }),
-        ),
+        Effect.gen(function* () {
+          const entry = options?.onlyIfOpen
+            ? yield* RcMap.getOption(states, key)
+            : Option.some(yield* RcMap.get(states, key));
+          if (Option.isNone(entry)) return Stream.empty;
+          const { state, readers } = entry.value;
+          if (!options?.keepAlive) {
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                readers.count++;
+                if (readers.deferredWakeup) {
+                  Queue.offerUnsafe(readers.deferredWakeup, undefined);
+                  readers.deferredWakeup = undefined;
+                }
+              }),
+              () =>
+                Effect.sync(() => {
+                  readers.count--;
+                }),
+            );
+          }
+          return SubscriptionRef.changes(state);
+        }),
       );
     },
     loadEarlier: Effect.fn("EnvironmentThreads.loadEarlier")(function* (ref, options) {

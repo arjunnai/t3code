@@ -1,6 +1,9 @@
 import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
+import { createEnvironmentThreadStateAtoms } from "../src/state/threads.ts";
+import { makeAtomRuntime } from "../testkit/story/Runner.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const { Shell, Thread } = Story;
@@ -13,6 +16,49 @@ const paginatedServerConfig = {
 } as const;
 
 describe("Spec: Thread Detail State, History Paging, and Deferred Turn Resolution", () => {
+  it.effect("defers only keep-alive wakeups and catches up from the live cursor on open", () => {
+    const box = Thread.box("env-thread-wakeup", { serverConfig: paginatedServerConfig });
+    return Story.make({ name: "thread-wakeup", hosts: [box] })(
+      Thread.open(box),
+      Story.do("keep the running thread warm", (state) =>
+        Effect.gen(function* () {
+          const atoms = createEnvironmentThreadStateAtoms(yield* makeAtomRuntime(state));
+          state.atomRegistry.mount(atoms.keepAliveAtom(box.environmentId, THREAD_ID));
+        }),
+      ),
+      Thread.acceptSub(box),
+      Thread.push(box, Thread.snapshot(7, THREAD), Thread.synced()),
+      Story.Network.wakeup("application-active"),
+      Story.Network.wakeup("application-active"),
+      Story.settle(),
+      Thread.expectHost(box, { subs: { opened: 1, active: 1 } }),
+      Thread.push(box, Thread.titleEvent(THREAD, 8, "Still streaming")),
+      Story.settle(),
+      Thread.mount(box),
+      Thread.expect(box, THREAD_ID, { title: "Still streaming" }),
+      Thread.acceptSub(box, { match: { afterSequence: 8 } }),
+      Thread.push(box, Thread.titleEvent(THREAD, 9, "Caught up"), Thread.synced()),
+      Thread.await(box, THREAD_ID, { status: "live", title: "Caught up" }),
+      Story.Network.wakeup("application-active"),
+      Thread.acceptSub(box, { match: { afterSequence: 9 } }),
+      Thread.push(box, Thread.synced()),
+      Thread.await(box, THREAD_ID, { status: "live" }),
+      Thread.unmount(box),
+      Story.settle(),
+      Story.Network.wakeup("application-active"),
+      Story.settle(),
+      Thread.expectHost(box, { subs: { opened: 3, active: 1 } }),
+      Story.Client.reconnect(box),
+      Thread.acceptSub(box, { match: { afterSequence: 9 } }),
+      Thread.push(box, Thread.titleEvent(THREAD, 10, "Reconnected"), Thread.synced()),
+      Story.settle(),
+      Thread.mount(box),
+      Thread.expect(box, THREAD_ID, { status: "live", title: "Reconnected" }),
+      Story.settle(),
+      Thread.expectHost(box, { subs: { opened: 4, active: 1 } }),
+    );
+  });
+
   it.effect(
     "retains warm thread data across remounts and aborts in-flight history loads on unmount",
     () => {
