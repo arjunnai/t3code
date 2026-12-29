@@ -221,32 +221,35 @@ it.effect(
 it.effect.each([
   {
     label: "discovers a new PR for the completed run's branch",
-    refName: "feature",
-    isDefaultRef: false,
+    local: { refName: "feature", isDefaultRef: false },
     threadBranch: "feature",
     activeRunId: null,
     expected: true,
   },
   {
+    label: "skips the display PR lookup when only the branch was refreshed",
+    local: null,
+    threadBranch: "feature",
+    activeRunId: null,
+    expected: false,
+  },
+  {
     label: "leaves the default branch's PR cache alone",
-    refName: "main",
-    isDefaultRef: true,
+    local: { refName: "main", isDefaultRef: true },
     threadBranch: "main",
     activeRunId: null,
     expected: false,
   },
   {
     label: "does not refresh another thread's checkout",
-    refName: "other",
-    isDefaultRef: false,
+    local: { refName: "other", isDefaultRef: false },
     threadBranch: "feature",
     activeRunId: null,
     expected: false,
   },
   {
     label: "does not refresh during a newer active run",
-    refName: "feature",
-    isDefaultRef: false,
+    local: { refName: "feature", isDefaultRef: false },
     threadBranch: "feature",
     activeRunId: RunId.make("newer-run"),
     expected: false,
@@ -255,8 +258,7 @@ it.effect.each([
   Effect.sync(() => {
     assert.equal(
       RunFinalization.shouldRefreshPullRequestStatus({
-        refName: scenario.refName,
-        isDefaultRef: scenario.isDefaultRef,
+        local: scenario.local,
         threadBranch: scenario.threadBranch,
         activeRunId: scenario.activeRunId,
         completedRunId: runId,

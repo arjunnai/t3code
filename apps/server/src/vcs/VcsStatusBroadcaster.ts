@@ -294,6 +294,10 @@ export class VcsStatusBroadcaster extends Context.Service<
     readonly getStatus: (
       input: VcsStatusInput,
     ) => Effect.Effect<VcsStatusResult, GitManagerServiceError>;
+    /** Returns null when only the branch needed publishing. */
+    readonly refreshAfterTurn: (
+      cwd: string,
+    ) => Effect.Effect<VcsStatusLocalResult | null, GitManagerServiceError>;
     readonly refreshLocalStatus: (
       cwd: string,
     ) => Effect.Effect<VcsStatusLocalResult, GitManagerServiceError>;
@@ -768,10 +772,9 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const refreshLocalStatus: VcsStatusBroadcaster["Service"]["refreshLocalStatus"] = Effect.fn(
-    "VcsStatusBroadcaster.refreshLocalStatus",
-  )(function* (rawCwd) {
-    const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
+  const refreshLocalStatus = Effect.fn("VcsStatusBroadcaster.refreshLocalStatus")(function* (
+    cwd: string,
+  ) {
     upstreamReads.delete(cwd);
     const local = yield* refreshLocalStatusCore(cwd);
     let cached = yield* getCachedStatus(cwd);
@@ -1380,6 +1383,21 @@ export const make = Effect.gen(function* () {
       ),
   );
 
+  const refreshAfterTurn: VcsStatusBroadcaster["Service"]["refreshAfterTurn"] = Effect.fn(
+    "VcsStatusBroadcaster.refreshAfterTurn",
+  )(function* (rawCwd) {
+    const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
+    // WorktreeBranchSync still needs HEAD. A cached or pending remote needs the full path
+    // for divergence and PR updates, even between subscriptions.
+    const needsDetails = () =>
+      detailedSubscribers.has(cwd) || wantsBranchChanges(cwd) || activeRemoteReads.has(cwd);
+    if (!needsDetails() && !(yield* getCachedStatus(cwd))?.remote) {
+      yield* refreshBranchStatusCore(cwd);
+      if (!needsDetails()) return null;
+    }
+    return yield* refreshLocalStatus(cwd);
+  });
+
   // A checkout outside T3 Code, such as `git switch` in the terminal, calls no refresh RPC.
   // Rereading remote too, without a fetch, sends the new branch with its own PR and counts.
   const publishCheckedOutRef = Effect.fn("VcsStatusBroadcaster.publishCheckedOutRef")(function* (
@@ -1793,7 +1811,11 @@ export const make = Effect.gen(function* () {
       Stream.map(({ cwd, refName }) => ({ cwd, refName })),
     ),
     getStatus,
-    refreshLocalStatus,
+    refreshAfterTurn,
+    // The normalized operation owns the span.
+    refreshLocalStatus: Effect.fnUntraced(function* (cwd) {
+      return yield* refreshLocalStatus(yield* withFileSystem(normalizeCwd(cwd)));
+    }),
     refreshAfterCheckout,
     refreshStatus: shareQueuedRefreshStatus,
     refreshPullRequestStatus,

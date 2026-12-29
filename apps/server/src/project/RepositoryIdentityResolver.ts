@@ -38,9 +38,10 @@ const GIT_PROCESS_CONCURRENCY = 4;
 // `rev-parse`, two bare-repository probes, `remote` and `config`.
 const GIT_CHECKS_PER_FOLDER = 5;
 
-// A repository without a usable remote. With a stamp of the config files that said so, the miss
-// keeps the positive TTL until one of them changes, so sweeps stop re-running Git for it.
-class Unresolved extends Data.Class<{ readonly stamp: string | undefined }> {}
+class CachedIdentity extends Data.Class<{
+  readonly identity: RepositoryIdentity | null;
+  readonly stamp: string | undefined;
+}> {}
 
 const REMOTE_CONFIG_PATTERN = "^(remote\\..*\\.(url|gh-resolved)|include(if\\..*)?\\.path)$";
 const INCLUDE_CONFIG_LINE = /^include(?:if\..*)?\.path(?: |$)/u;
@@ -70,7 +71,7 @@ export class RepositoryIdentityResolver extends Context.Service<
   {
     readonly resolve: (
       cwd: string,
-      options?: { readonly refresh?: boolean },
+      options?: { readonly refresh?: boolean | "if-changed" },
     ) => Effect.Effect<RepositoryIdentity | null, RepositoryIdentityUnavailableError>;
   }
 >()("t3/project/RepositoryIdentityResolver") {}
@@ -445,7 +446,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   cacheKey: RepositoryIdentityCacheKey,
   configStamp: string | undefined,
 ): Effect.fn.Return<
-  RepositoryIdentity | Unresolved,
+  CachedIdentity,
   RepositoryIdentityUnavailableError,
   ProcessRunner.ProcessRunner
 > {
@@ -466,7 +467,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     { concurrency: "unbounded" },
   );
   if (remoteResult.code !== 0) {
-    return new Unresolved({ stamp: undefined });
+    return new CachedIdentity({ identity: null, stamp: undefined });
   }
 
   // Exits 1 when no key matches.
@@ -481,27 +482,32 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     parseConfiguredRemoteUrls(resolved, emptyClears),
   );
   const remote = pickPrimaryRemote(remotes, resolved);
-  if (!remote) {
-    // The stamp cannot see a file that an include pulls in, so a config with one keeps retrying.
-    const stampCoversConfig =
-      configResult._tag === "Some" &&
-      (configResult.value.code === 0 || configResult.value.code === 1) &&
-      !resolved.split("\n").some((line) => INCLUDE_CONFIG_LINE.test(line));
-    return new Unresolved({ stamp: stampCoversConfig ? configStamp : undefined });
-  }
+  // Includes can change independently, and SSH aliases and self-hosted forge discovery
+  // depend on settings outside Git. Only reuse a turn's result when the stamp covers it.
+  const stamp =
+    configResult._tag === "Some" &&
+    (configResult.value.code === 0 || configResult.value.code === 1) &&
+    !resolved.split("\n").some((line) => INCLUDE_CONFIG_LINE.test(line)) &&
+    [...remotes.values()].every((url) =>
+      sourceControlDefinitions.findByPublicHost(parseGitRemoteHost(url)?.hostname ?? ""),
+    )
+      ? configStamp
+      : undefined;
+  if (!remote) return new CachedIdentity({ identity: null, stamp });
   const originUrl = remotes.get("origin");
   const keyUrl = yield* sshResolvedRemoteUrl(remote.remoteUrl);
   const originKeyUrl =
     originUrl === undefined || originUrl === remote.remoteUrl
       ? keyUrl
       : yield* sshResolvedRemoteUrl(originUrl);
-  return buildRepositoryIdentity({
+  const identity = buildRepositoryIdentity({
     ...remote,
     keyUrl,
     originUrl,
     originKeyUrl,
     rootPath: cacheKey.rootPath,
   });
+  return new CachedIdentity({ identity, stamp });
 });
 
 export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
@@ -530,7 +536,8 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   const timeToLive = (exit: Exit.Exit<unknown, unknown>) =>
     Exit.match(exit, {
       onSuccess: (value) =>
-        value === null || (value instanceof Unresolved && value.stamp === undefined)
+        value === null ||
+        (value instanceof CachedIdentity && value.identity === null && value.stamp === undefined)
           ? DEFAULT_NEGATIVE_CACHE_TTL
           : DEFAULT_POSITIVE_CACHE_TTL,
       onFailure: () => Duration.zero,
@@ -610,20 +617,37 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 
   const repositoryIdentityCache = yield* Cache.makeWith(
     (cacheKey: RepositoryIdentityCacheKey) =>
-      // Stamped before Git reads the files, so a write in between changes the next comparison.
-      configStamp(cacheKey).pipe(
-        Effect.flatMap((stamp) => resolveRepositoryIdentityFromCacheKey(cacheKey, stamp)),
-        Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
-        Effect.filterOrElse(
-          (identity): identity is Unresolved => identity instanceof Unresolved,
-          (identity) => refine(identity).pipe(Effect.orElseSucceed(() => identity)),
-        ),
-      ),
+      Effect.gen(function* () {
+        // Stamp before Git reads the files, so a write in between changes the next comparison.
+        const stamp = yield* configStamp(cacheKey);
+        const entry = yield* resolveRepositoryIdentityFromCacheKey(cacheKey, stamp).pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+        );
+        if (entry.identity === null) return entry;
+        return yield* refine(entry.identity).pipe(
+          Effect.map((identity) => new CachedIdentity({ identity, stamp: entry.stamp })),
+          Effect.orElseSucceed(
+            () => new CachedIdentity({ identity: entry.identity, stamp: undefined }),
+          ),
+        );
+      }),
     { capacity: cacheCapacity, timeToLive },
   );
 
   const resolve: RepositoryIdentityResolver["Service"]["resolve"] = Effect.fnUntraced(
     function* (cwd, options) {
+      if (options?.refresh === "if-changed") {
+        // A subfolder can acquire its own repository without touching the old root's config.
+        const key = Option.getOrUndefined(yield* Cache.getSuccess(repositoryRootCache, cwd));
+        if (key && !key.isBare && path.normalize(cwd) === path.normalize(key.rootPath)) {
+          const entry = Option.getOrUndefined(
+            yield* Cache.getSuccess(repositoryIdentityCache, key),
+          );
+          if (entry?.stamp !== undefined && entry.stamp === (yield* configStamp(key))) {
+            return entry.identity;
+          }
+        }
+      }
       if (options?.refresh) yield* Cache.invalidate(repositoryRootCache, cwd);
       const cacheKey = yield* Cache.get(repositoryRootCache, cwd);
       if (cacheKey === null) return null;
@@ -631,13 +655,12 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
       const cached = Option.getOrUndefined(
         yield* Cache.getOption(repositoryIdentityCache, cacheKey),
       );
-      if (cached instanceof Unresolved && cached.stamp !== undefined) {
+      if (cached?.identity === null && cached.stamp !== undefined) {
         if (cached.stamp === (yield* configStamp(cacheKey))) return null;
         // Drops only the entry read above; a concurrent caller may have replaced it already.
         yield* Cache.invalidateWhen(repositoryIdentityCache, cacheKey, (entry) => entry === cached);
       }
-      const identity = yield* Cache.get(repositoryIdentityCache, cacheKey);
-      return identity instanceof Unresolved ? null : identity;
+      return (yield* Cache.get(repositoryIdentityCache, cacheKey)).identity;
     },
   );
 

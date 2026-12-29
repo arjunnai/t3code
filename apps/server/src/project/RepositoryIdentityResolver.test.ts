@@ -255,11 +255,11 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         yield* git(dir, ["init"]);
         return dir;
       });
-      const localDir = yield* makeRepository("local");
+      const localDir = NodeFS.realpathSync.native(yield* makeRepository("local"));
       const worktreeConfigDir = yield* makeRepository("worktree-config");
       yield* git(worktreeConfigDir, ["config", "extensions.worktreeConfig", "true"]);
       const globalDir = yield* makeRepository("global");
-      const includedDir = yield* makeRepository("included");
+      const includedDir = NodeFS.realpathSync.native(yield* makeRepository("included"));
       const includedConfig = path.join(includedDir, "remotes.gitconfig");
       yield* fileSystem.writeFileString(includedConfig, "");
       yield* git(includedDir, ["config", "include.path", includedConfig]);
@@ -292,19 +292,25 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       expect(yield* sweep).toEqual([null, null, null, null]);
       expect(runs.map((args) => args[2])).toEqual(["remote", "config"]);
 
+      runs.length = 0;
+      const afterTurn = resolver.resolve(localDir, { refresh: "if-changed" });
+      expect(yield* afterTurn).toBeNull();
+      expect(runs).toEqual([]);
+
       yield* git(localDir, ["remote", "add", "origin", "git@github.com:T3Tools/local.git"]);
+      expect((yield* afterTurn)?.canonicalKey).toBe("github.com/t3tools/local");
+      runs.length = 0;
+      expect((yield* afterTurn)?.canonicalKey).toBe("github.com/t3tools/local");
+      expect(runs).toEqual([]);
+      yield* git(localDir, ["remote", "set-url", "origin", "git@github.com:T3Tools/other.git"]);
+      expect((yield* afterTurn)?.canonicalKey).toBe("github.com/t3tools/other");
+      yield* git(localDir, ["remote", "remove", "origin"]);
+      expect(yield* afterTurn).toBeNull();
       yield* git(worktreeConfigDir, [
         "config",
         "--worktree",
         "remote.origin.url",
         "git@github.com:T3Tools/worktree.git",
-      ]);
-      yield* git(globalDir, [
-        "config",
-        "--file",
-        globalConfig,
-        `includeIf.gitdir:${path.join(yield* fileSystem.realPath(globalDir), ".git")}.path`,
-        includedConfig,
       ]);
       yield* git(includedDir, [
         "config",
@@ -313,6 +319,17 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         "remote.origin.url",
         "git@github.com:T3Tools/included.git",
       ]);
+      expect((yield* resolver.resolve(includedDir, { refresh: "if-changed" }))?.canonicalKey).toBe(
+        "github.com/t3tools/included",
+      );
+      yield* git(globalDir, [
+        "config",
+        "--file",
+        globalConfig,
+        `includeIf.gitdir:${path.join(yield* fileSystem.realPath(globalDir), ".git")}.path`,
+        includedConfig,
+      ]);
+      yield* git(localDir, ["remote", "add", "origin", "git@github.com:T3Tools/local.git"]);
       yield* TestClock.adjust("2 minutes");
       expect((yield* sweep).map((identity) => identity?.canonicalKey)).toEqual([
         "github.com/t3tools/local",

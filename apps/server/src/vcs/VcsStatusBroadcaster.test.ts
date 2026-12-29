@@ -658,7 +658,7 @@ describe("VcsStatusBroadcaster", () => {
           ...state.currentLocalStatus,
           workingTree: { files: [], insertions: 20, deletions: 4 },
         };
-        yield* broadcaster.refreshLocalStatus("/repo");
+        assert.deepEqual(yield* broadcaster.refreshAfterTurn("/alias"), state.currentLocalStatus);
         assert.deepEqual(yield* secondDetails, [
           { _tag: "localUpdated", local: state.currentLocalStatus },
         ]);
@@ -668,7 +668,7 @@ describe("VcsStatusBroadcaster", () => {
           ...state.currentLocalStatus,
           workingTree: { files: [], insertions: 30, deletions: 5 },
         };
-        yield* broadcaster.refreshBranchStatus({ cwd: "/repo" });
+        assert.isNull(yield* broadcaster.refreshAfterTurn("/alias"));
         assert.equal(state.localStatusCalls, callsAfterRelease);
         const reopened = yield* Stream.toPull(
           broadcaster.streamStatus({ cwd: "/repo", includeRemote: false }),
@@ -690,6 +690,20 @@ describe("VcsStatusBroadcaster", () => {
       }).pipe(Effect.provide(layerTestFor(state)));
     },
   );
+
+  it.effect("publishes worktree switches after an unwatched turn without reading totals", () => {
+    const state = newState();
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const changes = yield* Stream.toPull(broadcaster.streamBranchChanges);
+      const next = yield* changes.pipe(Effect.forkScoped({ startImmediately: true }));
+      state.currentLocalStatus = { ...baseLocalStatus, refName: "feature/next" };
+      assert.isNull(yield* broadcaster.refreshAfterTurn("/repo"));
+      assert.deepEqual(yield* Fiber.join(next), [{ cwd: "/repo", refName: "feature/next" }]);
+      assert.equal(state.localStatusCalls, 0);
+      assert.equal(state.remoteStatusCalls, 0);
+    }).pipe(Effect.provide(layerTestFor(state)));
+  });
 
   it.effect("publishes the new branch before pending detailed status completes", () => {
     const state = newState();
@@ -1068,7 +1082,7 @@ describe("VcsStatusBroadcaster", () => {
 
       state.currentLocalStatus = { ...baseLocalStatus, refName: "feature/next" };
       state.currentRemoteStatus = baseRemoteStatus;
-      yield* broadcaster.refreshLocalStatus("/repo");
+      assert.deepEqual(yield* broadcaster.refreshAfterTurn("/repo"), state.currentLocalStatus);
       const refreshedBranch = yield* broadcaster.refreshPullRequestStatus("/repo");
       assert.deepStrictEqual(refreshedBranch, baseRemoteStatus);
       assert.equal(state.remoteStatusCalls, 3);

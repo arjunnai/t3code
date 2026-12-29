@@ -112,14 +112,14 @@ const make = Effect.gen(function* () {
 export const layer = Layer.effect(RunFinalizationService, make);
 
 export function shouldRefreshPullRequestStatus(input: {
-  readonly refName: string | null;
-  readonly isDefaultRef: boolean;
+  readonly local: { readonly refName: string | null; readonly isDefaultRef: boolean } | null;
   readonly threadBranch: string | null;
   readonly activeRunId: RunId | null;
   readonly completedRunId: RunId;
 }): boolean {
-  if (input.refName === null || input.isDefaultRef) return false;
-  if (input.threadBranch !== input.refName) return false;
+  if (input.local === null || input.local.refName === null || input.local.isDefaultRef)
+    return false;
+  if (input.threadBranch !== input.local.refName) return false;
   if (input.activeRunId !== null && input.activeRunId !== input.completedRunId) return false;
   return true;
 }
@@ -150,7 +150,7 @@ export const layerObserver = Layer.effect(
         if (Option.isNone(project)) return;
         const { workspaceRoot } = project.value;
         if ((yield* enrichment.readRepositoryIdentity(workspaceRoot)) !== null) return;
-        yield* enrichment.refreshRepositoryIdentity(workspaceRoot);
+        yield* enrichment.refreshRepositoryIdentity(workspaceRoot, { afterTurn: true });
       },
       (effect, projectId) =>
         effect.pipe(
@@ -182,7 +182,7 @@ export const layerObserver = Layer.effect(
         const fiber = yield* Effect.forEach(
           batch.cwds,
           (cwd) =>
-            vcsStatus.refreshLocalStatus(cwd).pipe(
+            vcsStatus.refreshAfterTurn(cwd).pipe(
               Effect.catch((error) =>
                 Effect.logWarning("failed to refresh repository status after run completion", {
                   threadId,
@@ -199,7 +199,7 @@ export const layerObserver = Layer.effect(
       refresh: Effect.fn("RunFinalizationService.refresh")(
         function* ({ cwd, threadId, runId }) {
           const [, local] = yield* Effect.all(
-            [workspaceEntries.refresh(cwd, "passive"), vcsStatus.refreshLocalStatus(cwd)],
+            [workspaceEntries.refresh(cwd, "passive"), vcsStatus.refreshAfterTurn(cwd)],
             { concurrency: "unbounded" },
           );
           const thread = yield* projections.getThreadShell(threadId);
@@ -210,8 +210,7 @@ export const layerObserver = Layer.effect(
           );
           if (
             !shouldRefreshPullRequestStatus({
-              refName: local.refName,
-              isDefaultRef: local.isDefaultRef,
+              local,
               threadBranch: thread.branch,
               activeRunId: thread.activeRunId,
               completedRunId: runId,

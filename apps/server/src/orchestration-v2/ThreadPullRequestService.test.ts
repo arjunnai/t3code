@@ -433,7 +433,9 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               return null;
             }),
         },
-        resolveRepositoryIdentity: () => Effect.succeed(acmeIdentity),
+        // The agent added the project's first remote. Only a refresh can see it.
+        resolveRepositoryIdentity: (_cwd, options) =>
+          Effect.succeed(options?.refresh ? acmeIdentity : null),
       });
       yield* Effect.gen(function* () {
         const service = yield* ThreadPullRequestService.make;
@@ -1138,7 +1140,8 @@ describe("ThreadPullRequestServiceV2 reads", () => {
   it.effect.each([
     { name: "reopened", fresh: { ...mergedPullRequest43, state: "open" as const }, writes: false },
     { name: "the same merged PR", fresh: mergedPullRequest43, writes: true },
-  ])("saves a remembered merged PR only when fresh git state finds $name", ({ fresh, writes }) =>
+    { name: "a removed remote", fresh: mergedPullRequest43, writes: false, removed: true },
+  ])("rechecks a cached merged PR before saving it ($name)", ({ fresh, writes, removed }) =>
     Effect.gen(function* () {
       const savedReference = {
         projectId: ProjectId.make("project-1"),
@@ -1171,7 +1174,8 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               return options?.freshGitState === true ? fresh : mergedPullRequest43;
             }),
         },
-        resolveRepositoryIdentity: () => Effect.succeed(acmeIdentity),
+        resolveRepositoryIdentity: (_cwd, options) =>
+          Effect.succeed(removed && options?.refresh === true ? null : acmeIdentity),
         backgroundPolicy: {
           shouldRunOpportunisticWork: Effect.succeed(true),
         },
