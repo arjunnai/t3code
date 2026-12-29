@@ -232,22 +232,24 @@ const isDomainError = Schema.is(
   ]),
 );
 
-export const readStorage = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
-  const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-  const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
-  const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
-  if (!pages[0] || !free[0] || !size[0] || !mode[0]) {
-    return yield* Effect.die(new Error("Missing SQLite storage information"));
-  }
-  const pageSize = size[0].page_size;
-  return {
-    databaseBytes: pages[0].page_count * pageSize,
-    reclaimableBytes: free[0].freelist_count * pageSize,
-    autoVacuum: mode[0].auto_vacuum,
-  };
-});
+export const readStorage = NodeSqliteClient.readOnly(
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
+    const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+    const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
+    const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
+    if (!pages[0] || !free[0] || !size[0] || !mode[0]) {
+      return yield* Effect.die(new Error("Missing SQLite storage information"));
+    }
+    const pageSize = size[0].page_size;
+    return {
+      databaseBytes: pages[0].page_count * pageSize,
+      reclaimableBytes: free[0].freelist_count * pageSize,
+      autoVacuum: mode[0].auto_vacuum,
+    };
+  }),
+);
 
 const lockError =
   (path: string) =>

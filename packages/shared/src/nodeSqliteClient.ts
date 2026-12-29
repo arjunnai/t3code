@@ -212,9 +212,10 @@ const settingPragma = new RegExp(
   "i",
 );
 
-// One thread history page can read more than SQLite's default 2 MiB cache holds.
-// Every pooled reader can fill its own cache, and 64 MiB measured no faster than this.
-const READER_CACHE_KIB = 16 * 1024;
+// One thread history page can read more than SQLite's default 2 MiB cache holds, and writer commits
+// revisit hot table and index pages that a large database evicts at that default. The writer and
+// each of the four pooled readers cap their page cache here, 80 MiB in total.
+const SQLITE_CACHE_KIB = 16 * 1024;
 
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
@@ -234,7 +235,7 @@ try {
     allowExtension: workerData.allowExtension,
   });
   next.exec("PRAGMA busy_timeout = 5000;");
-  if (workerData.readOnly) next.exec("PRAGMA cache_size = -${READER_CACHE_KIB};");
+  next.exec("PRAGMA cache_size = -" + workerData.cacheKiB + ";");
   for (const setting of workerData.settings) next.prepare(setting).all();
   // Reads the header, so a file that is not a database fails here rather than on first use.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
@@ -605,6 +606,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       workerData: {
         filename: options.filename,
         readOnly,
+        cacheKiB: SQLITE_CACHE_KIB,
         requireWal: options.role === "reader",
         allowExtension: false,
         prepareCacheSize: 200,
@@ -1104,11 +1106,20 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const makeConnection = Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const db = yield* Effect.try({
-      try: () =>
-        new NodeSqlite.DatabaseSync(options.filename, {
+      try: () => {
+        const database = new NodeSqlite.DatabaseSync(options.filename, {
           readOnly: options.readonly ?? false,
           allowExtension: false,
-        }),
+        });
+        try {
+          // In-memory databases keep their pages in memory regardless of the cache limit.
+          if (isFileDatabase) database.exec(`PRAGMA cache_size = -${SQLITE_CACHE_KIB};`);
+        } catch (cause) {
+          database.close();
+          throw cause;
+        }
+        return database;
+      },
       catch: (cause) =>
         new SqlError.SqlError({
           reason: classifyError(cause, "Failed to open database", "open"),

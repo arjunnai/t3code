@@ -604,6 +604,31 @@ it.effect("keeps read-only work inside a write transaction on the writer", () =>
   ),
 );
 
+it.effect(
+  "caps file-backed connections at a 16 MiB page cache and leaves memory databases alone",
+  () =>
+    Effect.gen(function* () {
+      const { filename } = yield* makeTempDatabase;
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepEqual(yield* sql`PRAGMA cache_size`, [{ cache_size: -16384 }]);
+        assert.deepEqual(yield* sql`PRAGMA cache_size`.pipe(SqliteClient.readOnly), [
+          { cache_size: -16384 },
+        ]);
+      }).pipe(
+        Effect.provide(SqliteClient.layer({ filename, writerWorker: true, readerWorker: true })),
+      );
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepEqual(yield* sql`PRAGMA cache_size`, [{ cache_size: -16384 }]);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename })));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepEqual(yield* sql`PRAGMA cache_size`, [{ cache_size: -2000 }]);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" })));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("writes again after the writer stops, with the caller's pragmas intact", () =>
   Effect.gen(function* () {
     const { filename } = yield* makeTempDatabase;
