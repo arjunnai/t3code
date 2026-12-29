@@ -4056,7 +4056,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...(context === null ? { sessionScoped: true } : {}),
           });
         });
-        let scheduleDeferredFinalize: (context: ActiveAcpTurn) => Effect.Effect<void> = () =>
+        let armDeferredFinalize: (context: ActiveAcpTurn) => Effect.Effect<void> = () =>
           Effect.void;
         let scheduleUnsettledReplyVerification: (
           context: ActiveAcpTurn,
@@ -6562,7 +6562,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             if (!defersFinalizeForBackgroundWork) return;
             if (!context.promptSettled || context.finalized) return;
             if (hasDeferredBackgroundWork(context)) return;
-            yield* scheduleDeferredFinalize(context);
+            yield* armDeferredFinalize(context);
           });
 
         interface OutlivingSubagentCandidate {
@@ -11476,7 +11476,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             turnPromptSentAt.get(context.nativeThreadId),
           ) ?? Effect.succeed(false);
 
-        scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
+        // Streaming updates reset this timer on every chunk of a deferred reply.
+        armDeferredFinalize = Effect.fnUntraced(function* (context) {
           if (!defersFinalizeForBackgroundWork) return;
           if (!context.promptSettled || context.finalized || context.interrupted) return;
           if (hasDeferredBackgroundWork(context)) return;
@@ -11508,6 +11509,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
           yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
         });
+
+        const scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(armDeferredFinalize);
 
         const canDetachOpenPromptCommands =
           flavor.postSettleCommandHold !== undefined && steersWithPrompt;
