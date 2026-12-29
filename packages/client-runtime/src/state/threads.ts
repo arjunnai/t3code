@@ -13,22 +13,29 @@ import { EMPTY_ENVIRONMENT_THREAD_STATE } from "./threadState.ts";
 export function createEnvironmentThreadStateAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentThreads.EnvironmentThreads | R, E>,
 ) {
-  const family = Atom.family((key: string) => {
-    const ref = parseThreadKey(key);
-    return runtime
-      .atom(
-        Stream.unwrap(
-          Effect.map(EnvironmentThreads.EnvironmentThreads, (threads) => threads.changes(ref)),
-        ),
-        { initialValue: EMPTY_ENVIRONMENT_THREAD_STATE },
-      )
-      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state:${key}`));
-  });
+  const makeStateAtom = (keepAlive: boolean) => {
+    const family = Atom.family((key: string) => {
+      const ref = parseThreadKey(key);
+      return runtime
+        .atom(
+          Stream.unwrap(
+            Effect.map(EnvironmentThreads.EnvironmentThreads, (threads) =>
+              threads.changes(ref, { keepAlive }),
+            ),
+          ),
+          { initialValue: EMPTY_ENVIRONMENT_THREAD_STATE },
+        )
+        .pipe(
+          Atom.setIdleTTL(0),
+          Atom.withLabel(`environment-thread-${keepAlive ? "keep-alive" : "state"}:${key}`),
+        );
+    });
 
-  return {
-    stateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
-      family(threadKey({ environmentId, threadId })),
+    return (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
+      family(threadKey({ environmentId, threadId }));
   };
+
+  return { stateAtom: makeStateAtom(false), keepAliveAtom: makeStateAtom(true) };
 }
 
 export { threadErrorText } from "./environmentThreads.ts";
