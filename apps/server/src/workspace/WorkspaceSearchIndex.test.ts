@@ -158,7 +158,9 @@ it.live("answers content searches with git grep while a slow content index build
       "*.bin filter=pointer\n",
     );
     yield* fileSystem.writeFile(path.join(cwd, "filtered.bin"), oversized);
-    yield* git("add", "filtered.bin");
+    const edited = path.join(cwd, "edited.txt");
+    yield* fileSystem.writeFileString(edited, "kiwi\n");
+    yield* git("add", "filtered.bin", "edited.txt");
 
     let isWarmupComplete = false;
     const grep = vi.fn(async () => ({
@@ -221,7 +223,19 @@ it.live("answers content searches with git grep while a slow content index build
       ],
       truncated: false,
     });
+    // No watch events between keystrokes. Both a tracked edit and a new file must be sized
+    // immediately, including after git add moves them out of the modified/untracked listing.
+    const created = path.join(cwd, "created.txt");
+    yield* fileSystem.writeFile(edited, oversized);
+    yield* fileSystem.writeFile(created, oversized);
     expect((yield* search({ caseSensitive: true, wholeWord: true })).matches).toEqual([]);
+    yield* git("add", "edited.txt", "created.txt");
+    yield* fileSystem.writeFileString(edited, "needle\n");
+    expect((yield* search({ caseSensitive: true })).matches.map((hit) => hit.path)).toEqual([
+      "edited.txt",
+      "src/a.ts",
+    ]);
+    yield* fileSystem.remove(edited);
     expect((yield* search({ query: "kiwi" })).matches.map((match) => match.path)).toEqual([
       "data/small.txt",
     ]);
